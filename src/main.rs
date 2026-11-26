@@ -1,15 +1,21 @@
-use gpui::*;
+mod theme;
 
-struct QuarkApp;
+use gpui::*;
+use theme::Theme;
+
+struct QuarkApp {
+    theme: Theme,
+}
 
 impl Render for QuarkApp {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
         div()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x1b1a23))
-            .text_color(rgb(0xe2e3e8))
+            .bg(t.bg)
+            .text_color(t.text)
             .items_center()
             .justify_center()
             .gap_3()
@@ -17,13 +23,13 @@ impl Render for QuarkApp {
                 div()
                     .text_2xl()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xb88ce8))
+                    .text_color(t.accent)
                     .child("Quark"),
             )
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgb(0xa4a6b3))
+                    .text_color(t.muted)
                     .child("A coding agent inspired by pi"),
             )
     }
@@ -41,7 +47,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| QuarkApp),
+            |_, cx| cx.new(|_| QuarkApp { theme: Theme::dark() }),
         )
         .expect("failed to open window");
         cx.activate(true);
