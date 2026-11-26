@@ -1,6 +1,7 @@
 mod auth;
 mod session;
 mod theme;
+mod tools;
 
 use gpui::*;
 use theme::Theme;
