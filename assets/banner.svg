@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" width="1200" height="300" fill="none">
+  <rect width="1200" height="300" rx="20" fill="#0c0d10"/>
+  <rect x="1" y="1" width="1198" height="298" rx="19" stroke="#20232c" stroke-width="2"/>
+
+  <!-- Subtle architectural hairlines -->
+  <g stroke="#181b23" stroke-width="1">
+    <line x1="0" y1="75" x2="1200" y2="75"/>
+    <line x1="0" y1="225" x2="1200" y2="225"/>
+    <line x1="280" y1="0" x2="280" y2="300"/>
+    <line x1="920" y1="0" x2="920" y2="300"/>
+  </g>
+
+  <!-- Quark geometric emblem -->
+  <rect x="96" y="78" width="144" height="144" rx="34" fill="#14161c" stroke="#2e3340" stroke-width="2"/>
+  <path d="M168 118 L142 170 L194 170 Z" stroke="#2e3340" stroke-width="3.5" stroke-linejoin="round"/>
+  <circle cx="168" cy="118" r="14" fill="#4c8dff"/>
+  <circle cx="142" cy="170" r="14" fill="#edf0f5"/>
+  <circle cx="194" cy="170" r="14" fill="#8b92a2"/>
+
+  <!-- Wordmark -->
+  <text x="308" y="148" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', system-ui, sans-serif" font-size="64" font-weight="700" letter-spacing="-2" fill="#edf0f5">Quark</text>
+  <text x="310" y="186" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', system-ui, sans-serif" font-size="20" font-weight="400" fill="#8b92a2">Minimal, GPU-accelerated Rust coding agent built on Zed's GPUI.</text>
+
+  <!-- Quiet metadata pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13" font-weight="500">
+    <rect x="310" y="210" width="106" height="30" rx="7" fill="#15171d" stroke="#262a35"/>
+    <text x="363" y="230" text-anchor="middle" fill="#4c8dff">RUST 2024</text>
+
+    <rect x="428" y="210" width="114" height="30" rx="7" fill="#15171d" stroke="#262a35"/>
+    <text x="485" y="230" text-anchor="middle" fill="#edf0f5">ZED GPUI</text>
+
+    <rect x="554" y="210" width="148" height="30" rx="7" fill="#15171d" stroke="#262a35"/>
+    <text x="628" y="230" text-anchor="middle" fill="#a3aab8">PI JSONL v3</text>
+
+    <rect x="714" y="210" width="152" height="30" rx="7" fill="#15171d" stroke="#262a35"/>
+    <text x="790" y="230" text-anchor="middle" fill="#49b685">COPILOT AUTH</text>
+  </g>
+</svg>

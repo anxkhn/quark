@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" fill="none">
+  <rect x="6" y="6" width="148" height="148" rx="36" fill="#101216" stroke="#2a2e3a" stroke-width="2.5"/>
+  <!-- Strong-force triad bonds -->
+  <path d="M80 48 L52 104 L108 104 Z" stroke="#2e3340" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Three quarks -->
+  <circle cx="80" cy="48" r="16" fill="#4c8dff"/>
+  <circle cx="52" cy="104" r="16" fill="#edf0f5"/>
+  <circle cx="108" cy="104" r="16" fill="#8b92a2"/>
+</svg>
