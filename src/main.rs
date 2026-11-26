@@ -1,4 +1,5 @@
 mod auth;
+mod session;
 mod theme;
 
 use gpui::*;
