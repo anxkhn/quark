@@ -1424,6 +1424,7 @@ impl Render for QuarkView {
                             .flex()
                             .flex_col()
                             .gap_3()
+                            .w_full()
                             .max_w(px(960.0))
                             .mx_auto()
                             .when(messages.is_empty() && !self.streaming, |el| {
@@ -1578,12 +1579,13 @@ fn render_markdown(md: &str, t: Theme) -> Div {
             col = col.child(
                 div()
                     .flex()
+                    .w_full()
                     .gap_2()
                     .child(div().text_sm().text_color(t.accent).child("•"))
-                    .child(div().flex_1().text_sm().text_color(t.text).child(item.to_string())),
+                    .child(div().flex_1().min_w_0().text_sm().text_color(t.text).child(item.replace("**", ""))),
             );
         } else if !line.trim().is_empty() {
-            col = col.child(div().text_sm().text_color(t.text).child(line.to_string()));
+            col = col.child(div().w_full().min_w_0().text_sm().text_color(t.text).child(line.replace("**", "")));
         }
     }
     if in_code && !code_buf.is_empty() {
