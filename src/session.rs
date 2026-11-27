@@ -436,8 +436,8 @@ impl Session {
         }
         let html = format!(
             "<!doctype html><html><head><meta charset='utf-8'><title>Quark Session {}</title>\
-            <style>body{{background:#161520;color:#e3e4e8;font-family:system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1rem;}}\
-            section{{background:#1c1b28;border:1px solid #3a3b4a;border-radius:10px;padding:1rem;margin:1rem 0;}}\
+            <style>body{{background:#0c0d10;color:#eef0f4;font-family:system-ui,-apple-system,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;}}\
+            section{{background:#14161c;border:1px solid #22252f;border-radius:10px;padding:1rem;margin:1rem 0;}}\
             pre{{white-space:pre-wrap;font-family:ui-monospace,monospace;}}</style></head><body><h1>Quark Session</h1>{body}</body></html>",
             html_escape(&self.header.id)
         );

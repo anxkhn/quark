@@ -1,6 +1,6 @@
 [package]
 name = "quark"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A small native coding agent in Rust on GPUI, inspired by pi"
 license = "GPL-3.0-or-later"
