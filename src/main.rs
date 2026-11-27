@@ -1,9 +1,12 @@
 mod agent;
 mod auth;
+mod cli;
 mod session;
 mod theme;
 mod tools;
 
+use clap::Parser;
+use cli::{Cli, RunMode};
 use gpui::*;
 use theme::Theme;
 
@@ -40,7 +43,18 @@ impl Render for QuarkApp {
 }
 
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let cli = Cli::parse();
+    if cli.effective_mode() != RunMode::Interactive {
+        let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+        if let Err(err) = rt.block_on(cli::run_headless(cli)) {
+            eprintln!("Error: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let initial_theme = Theme::by_name(&cli.theme);
+    gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1100.0), px(740.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -51,7 +65,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| QuarkApp { theme: Theme::dark() }),
+            move |_, cx| cx.new(|_| QuarkApp { theme: initial_theme }),
         )
         .expect("failed to open window");
         cx.activate(true);

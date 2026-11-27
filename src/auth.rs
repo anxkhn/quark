@@ -200,26 +200,34 @@ async fn exchange_copilot_token(
         .await
         .context("failed to reach GitHub Copilot token endpoint")?;
     let status = resp.status();
-    let body: Value = resp.json().await.context("invalid Copilot token JSON")?;
-    if !status.is_success() {
-        return Err(anyhow!("Copilot token exchange failed ({status}): {body}"));
-    }
-    let token = body["token"]
-        .as_str()
-        .ok_or_else(|| anyhow!("Copilot token missing in response"))?
-        .to_string();
-    let expires_sec = body["expires_at"].as_u64().unwrap_or(0);
-    let expires_ms = expires_sec.saturating_mul(1000).saturating_sub(300_000);
-    let base_url = base_url_from_copilot_token(&token)
-        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".into());
+    let text = resp.text().await.unwrap_or_default();
+    if status.is_success()
+        && let Ok(body) = serde_json::from_str::<Value>(&text)
+        && let Some(token) = body["token"].as_str()
+    {
+        let expires_sec = body["expires_at"].as_u64().unwrap_or(0);
+        let expires_ms = expires_sec.saturating_mul(1000).saturating_sub(300_000);
+        let base_url = base_url_from_copilot_token(token)
+            .unwrap_or_else(|| "https://api.individual.githubcopilot.com".into());
 
+        return Ok(ResolvedAuth {
+            provider: "github-copilot".into(),
+            api_key: token.to_string(),
+            base_url,
+            is_copilot: true,
+            source: source.to_string(),
+            expires_ms,
+        });
+    }
+
+    // Direct OAuth tokens (e.g. OpenCode GitHub Copilot OAuth) authenticate directly against api.githubcopilot.com.
     Ok(ResolvedAuth {
         provider: "github-copilot".into(),
-        api_key: token,
-        base_url,
+        api_key: github_token.to_string(),
+        base_url: "https://api.githubcopilot.com".into(),
         is_copilot: true,
         source: source.to_string(),
-        expires_ms,
+        expires_ms: now_ms() + 3_600_000,
     })
 }
 
