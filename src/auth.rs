@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[allow(dead_code)]
 pub const COPILOT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
 pub const COPILOT_HEADERS: [(&str, &str); 4] = [

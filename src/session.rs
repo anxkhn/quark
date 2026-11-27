@@ -138,7 +138,6 @@ pub struct SessionEntry {
 #[derive(Clone, Debug)]
 pub struct SessionSummary {
     pub path: PathBuf,
-    pub id: String,
     pub name: String,
     pub timestamp: String,
     pub message_count: usize,
@@ -255,7 +254,6 @@ impl Session {
                     .count();
                 out.push(SessionSummary {
                     path: p,
-                    id: sess.header.id,
                     name: sess
                         .name
                         .or(first_user)
