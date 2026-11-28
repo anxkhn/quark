@@ -230,34 +230,43 @@ fn run_write(args: &Value, cwd: &Path) -> Result<ToolOutcome> {
     Ok(ToolOutcome::ok(format!("Wrote {} bytes to {}", content.len(), raw_path)))
 }
 
+/// Accepts the argument shapes models actually send, matching pi's edit normalizer:
+/// `edits` as an array, a single object, or a JSON string, plus a top-level oldText/newText pair.
+fn edit_pairs(args: &Value) -> Result<Vec<(String, String)>> {
+    let pair = |item: &Value| -> Option<(String, String)> {
+        Some((item["oldText"].as_str()?.to_string(), item["newText"].as_str()?.to_string()))
+    };
+    let edits = match &args["edits"] {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
+        other => other.clone(),
+    };
+    let mut pairs: Vec<(String, String)> = match &edits {
+        Value::Array(items) => items.iter().filter_map(pair).collect(),
+        Value::Object(_) => pair(&edits).into_iter().collect(),
+        _ => Vec::new(),
+    };
+    pairs.extend(pair(args));
+    if pairs.is_empty() {
+        return Err(anyhow!("Edit tool input is invalid. edits must contain at least one replacement."));
+    }
+    Ok(pairs)
+}
+
 fn run_edit(args: &Value, cwd: &Path) -> Result<ToolOutcome> {
     let raw_path = args["path"].as_str().ok_or_else(|| anyhow!("missing 'path'"))?;
     let path = resolve_path(cwd, raw_path);
     let original = fs::read_to_string(&path)?;
 
-    let mut pairs: Vec<(&str, &str)> = Vec::new();
-    if let Some(arr) = args["edits"].as_array() {
-        for item in arr {
-            let old = item["oldText"].as_str().ok_or_else(|| anyhow!("edit missing oldText"))?;
-            let new = item["newText"].as_str().ok_or_else(|| anyhow!("edit missing newText"))?;
-            pairs.push((old, new));
-        }
-    } else if let (Some(old), Some(new)) = (args["oldText"].as_str(), args["newText"].as_str()) {
-        pairs.push((old, new));
-    } else {
-        return Err(anyhow!("missing 'edits' array"));
-    }
-
     let mut updated = original.clone();
-    for (old, new) in pairs {
-        let count = updated.matches(old).count();
+    for (old, new) in edit_pairs(args)? {
+        let count = updated.matches(old.as_str()).count();
         if count == 0 {
             return Err(anyhow!("oldText not found in {raw_path}"));
         }
         if count > 1 {
             return Err(anyhow!("oldText matched {count} times in {raw_path}; must be unique"));
         }
-        updated = updated.replacen(old, new, 1);
+        updated = updated.replacen(old.as_str(), &new, 1);
     }
 
     fs::write(&path, &updated)?;
@@ -425,6 +434,17 @@ mod tests {
         assert!(!b.is_error && b.output.contains("hi-pi"));
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn edit_accepts_loose_argument_shapes() -> Result<()> {
+        let one = json!({"oldText": "a", "newText": "b"});
+        assert_eq!(edit_pairs(&json!({"edits": [one.clone()]}))?.len(), 1);
+        assert_eq!(edit_pairs(&json!({"edits": one.clone()}))?.len(), 1);
+        assert_eq!(edit_pairs(&json!({"edits": "[{\"oldText\":\"a\",\"newText\":\"b\"}]"}))?.len(), 1);
+        assert_eq!(edit_pairs(&json!({"edits": [one], "oldText": "c", "newText": "d"}))?.len(), 2);
+        assert!(edit_pairs(&json!({"edits": "not json"})).is_err());
         Ok(())
     }
 }
