@@ -763,7 +763,7 @@ impl QuarkView {
                     .children(self.saved_sessions.iter().take(18).enumerate().map(|(i, s)| {
                         let is_active = current_path == Some(&s.path);
                         let path = s.path.clone();
-                        let label: String = s.name.chars().take(28).collect();
+                        let label = truncate_label(&s.name, 28);
                         div()
                             .id(ElementId::Name(format!("th-{i}").into()))
                             .flex()
@@ -861,11 +861,16 @@ impl QuarkView {
 
     fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let title = self
-            .session
-            .name
-            .clone()
-            .unwrap_or_else(|| "New thread".into());
+        let title = self.session.name.clone().unwrap_or_else(|| {
+            self.session
+                .branch_messages()
+                .iter()
+                .find_map(|m| match m {
+                    SessionMessage::User { content, .. } => Some(truncate_label(content, 56)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "New thread".into())
+        });
 
         div()
             .h(px(46.0))
@@ -1163,7 +1168,7 @@ impl QuarkView {
                                     .child(if *is_error {
                                         "failed".into()
                                     } else {
-                                        format!("{line_count} lines")
+                                        format!("{line_count} {}", if line_count == 1 { "line" } else { "lines" })
                                     }),
                             ),
                     );
@@ -1337,7 +1342,7 @@ impl QuarkView {
                                 })),
                         )
                     })
-                    // Floating Codex-style composer dock with Apple superellipse corners
+                    // Composer with superellipse corners
                     .child(
                         div()
                             .relative()
@@ -1504,7 +1509,7 @@ impl QuarkView {
             Overlay::Hotkeys => "Keyboard shortcuts",
         };
 
-        let mut body = div().flex().flex_col().gap_0p5().max_h(px(380.0)).overflow_hidden();
+        let mut body = div().flex().flex_col().gap_0p5().max_h(px(470.0)).overflow_hidden();
 
         match overlay {
             Overlay::Model => {
@@ -1770,7 +1775,7 @@ impl QuarkView {
                     ("Tab", "Autocomplete /command"),
                     ("Ctrl+B", "Toggle sidebar"),
                     ("Ctrl+N", "New thread"),
-                    ("Ctrl+K", "Open model & pricing picker"),
+                    ("Ctrl+K", "Model, context, and effort"),
                     ("Ctrl+W", "Toggle short / long context window"),
                     ("Ctrl+P", "Cycle active model"),
                     ("Ctrl+T", "Cycle reasoning effort"),
@@ -2081,6 +2086,16 @@ fn setting_row(id: &'static str, label: &str, value: &str, t: Theme) -> Stateful
         .active(move |s| s.bg(t.surface_active))
         .child(div().text_sm().text_color(t.ink).child(label.to_string()))
         .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(t.accent).child(value.to_string()))
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(max_chars - 1).collect();
+    let cut = cut.rsplit_once(' ').map(|(head, _)| head).unwrap_or(&cut);
+    format!("{}…", cut.trim_end_matches([',', '.', ';', ':']))
 }
 
 fn tool_title(name: &str) -> &'static str {

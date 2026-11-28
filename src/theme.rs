@@ -1,6 +1,6 @@
 use gpui::{Rgba, rgb};
 
-/// Restrained macOS / Linear / Codex surface palette with a single Rust-ember accent.
+/// Dark and light color tokens with a single blue accent.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub name: &'static str,
