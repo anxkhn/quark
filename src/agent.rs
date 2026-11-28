@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::auth::{COPILOT_HEADERS, ResolvedAuth, copilot_dynamic_headers};
+use crate::auth::{COPILOT_HEADERS, ContextMode, ResolvedAuth, copilot_dynamic_headers};
 use crate::session::{SessionMessage, TokenUsage, ToolCall};
 use crate::tools::{execute_tool, openai_tool_definitions};
 
@@ -101,11 +101,13 @@ fn to_api_messages(system_prompt: &str, history: &[SessionMessage]) -> Vec<Value
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_loop(
     client: Client,
     auth: ResolvedAuth,
     model: String,
     thinking_level: String,
+    context_mode: ContextMode,
     cwd: std::path::PathBuf,
     mut history: Vec<SessionMessage>,
     cancel: Arc<AtomicBool>,
@@ -130,6 +132,7 @@ pub async fn run_agent_loop(
             &auth,
             &model,
             &thinking_level,
+            context_mode,
             &messages,
             &tools,
             last_role,
@@ -193,6 +196,7 @@ async fn stream_completion(
     auth: &ResolvedAuth,
     model: &str,
     thinking_level: &str,
+    context_mode: ContextMode,
     messages: &[Value],
     tools: &Value,
     last_role: &str,
@@ -207,12 +211,8 @@ async fn stream_completion(
         "stream": true,
         "stream_options": { "include_usage": true }
     });
-    if thinking_level != "off" && (model.contains("o3") || model.contains("o4") || model.contains("gpt-5")) {
-        body["reasoning_effort"] = json!(match thinking_level {
-            "minimal" | "low" => "low",
-            "medium" => "medium",
-            _ => "high",
-        });
+    if thinking_level != "off" && thinking_level != "none" {
+        body["reasoning_effort"] = json!(thinking_level);
     }
 
     let mut req = client
@@ -226,6 +226,9 @@ async fn stream_completion(
         }
         for (k, v) in copilot_dynamic_headers(last_role, false) {
             req = req.header(k, v);
+        }
+        if context_mode == ContextMode::Long && model.starts_with("claude-") {
+            req = req.header("anthropic-beta", "context-1m-2025-08-07");
         }
     }
 

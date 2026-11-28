@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 
 use crate::agent::{AgentEvent, run_agent_loop};
-use crate::auth::{fetch_models, resolve_auth};
+use crate::auth::{ContextMode, fetch_models, resolve_auth};
 use crate::session::{Session, SessionMessage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -43,6 +43,10 @@ pub struct Cli {
     /// Thinking level: off, minimal, low, medium, high, xhigh, max
     #[arg(long, default_value = "medium")]
     pub thinking: String,
+
+    /// Context window tier: short (cheaper default) or long (extended 1M context)
+    #[arg(long, default_value = "short")]
+    pub context: String,
 
     /// Theme: dark or light
     #[arg(long, default_value = "dark")]
@@ -122,6 +126,7 @@ pub async fn run_headless(cli: Cli) -> Result<()> {
         &auth,
         &cli.model,
         &cli.thinking,
+        ContextMode::from_str(&cli.context),
         &cwd,
         &mut session,
         prompt,
@@ -136,6 +141,7 @@ async fn run_single_prompt(
     auth: &crate::auth::ResolvedAuth,
     model: &str,
     thinking: &str,
+    context_mode: ContextMode,
     cwd: &std::path::Path,
     session: &mut Session,
     prompt: String,
@@ -153,6 +159,7 @@ async fn run_single_prompt(
         auth.clone(),
         model.to_string(),
         thinking.to_string(),
+        context_mode,
         cwd.to_path_buf(),
         history,
         cancel,
@@ -269,6 +276,7 @@ async fn run_rpc_loop(
                         &auth,
                         &cli.model,
                         &cli.thinking,
+                        ContextMode::from_str(&cli.context),
                         &cwd,
                         &mut session,
                         msg.to_string(),
