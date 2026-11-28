@@ -23,6 +23,13 @@ fn main() {
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.text_system()
+            .add_fonts(vec![
+                include_bytes!("../assets/fonts/GoogleSansFlex.ttf").as_slice().into(),
+                include_bytes!("../assets/fonts/IntelOneMono-Regular.ttf").as_slice().into(),
+                include_bytes!("../assets/fonts/IntelOneMono-Medium.ttf").as_slice().into(),
+            ])
+            .expect("failed to load bundled fonts");
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         let cli = cli.clone();
         cx.open_window(
