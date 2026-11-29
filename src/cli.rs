@@ -1,15 +1,15 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, ValueEnum};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc;
 
-use crate::agent::{AgentEvent, run_agent_loop};
+use crate::agent::{AgentConfig, AgentEvent, run_agent_loop};
 use crate::auth::{ContextMode, fetch_models, resolve_auth};
 use crate::session::{Session, SessionMessage};
 
@@ -22,56 +22,44 @@ pub enum RunMode {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "quark", version, about = "Quark: fast native Rust + GPUI coding agent")]
+#[command(name = "quark", version, about = "Quark: a native Rust + GPUI coding agent")]
 pub struct Cli {
     /// Non-interactive print mode (alias for --mode text)
     #[arg(short = 'p', long = "print")]
     pub print: bool,
-
     /// Execution mode: interactive (GPUI), text, json, or rpc
     #[arg(long, value_enum, default_value_t = RunMode::Interactive)]
     pub mode: RunMode,
-
-    /// Model ID (e.g. gpt-4.1, claude-sonnet-4, gpt-5)
+    /// Model ID
     #[arg(long, default_value = "gpt-4.1")]
     pub model: String,
-
     /// Provider override (github-copilot, openai, openrouter)
     #[arg(long)]
     pub provider: Option<String>,
-
     /// Thinking level: off, minimal, low, medium, high, xhigh, max
     #[arg(long, default_value = "medium")]
     pub thinking: String,
-
-    /// Context window tier: short (cheaper default) or long (extended 1M context)
+    /// Context window: short or long
     #[arg(long, default_value = "short")]
     pub context: String,
-
     /// Theme: dark or light
     #[arg(long, default_value = "dark")]
     pub theme: String,
-
     /// Continue the most recent session for this directory
     #[arg(short = 'c', long = "continue")]
     pub continue_session: bool,
-
     /// Open a specific JSONL session file
     #[arg(long)]
     pub session: Option<PathBuf>,
-
     /// Disable session persistence
     #[arg(long)]
     pub no_session: bool,
-
     /// Working directory
     #[arg(long)]
     pub cwd: Option<PathBuf>,
-
-    /// Open an initial UI overlay (model, tree, resume, settings, hotkeys)
+    /// Open a dialog on start (model, tree, settings, hotkeys)
     #[arg(long)]
     pub overlay: Option<String>,
-
     /// Initial prompt text
     #[arg(trailing_var_arg = true)]
     pub prompt: Vec<String>,
@@ -83,19 +71,16 @@ impl Cli {
     }
 
     pub fn resolved_cwd(&self) -> PathBuf {
-        self.cwd
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        self.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into())
     }
 
     pub fn initial_prompt(&self) -> Option<String> {
-        let joined = self.prompt.join(" ").trim().to_string();
-        if joined.is_empty() { None } else { Some(joined) }
+        Some(self.prompt.join(" ").trim().to_string()).filter(|p| !p.is_empty())
     }
 }
 
-pub fn load_or_create_session(cli: &Cli, cwd: &std::path::Path) -> Result<Session> {
-    if let Some(ref path) = cli.session {
+pub fn load_or_create_session(cli: &Cli, cwd: &Path) -> Result<Session> {
+    if let Some(path) = &cli.session {
         return Session::open(path);
     }
     if cli.continue_session
@@ -107,189 +92,110 @@ pub fn load_or_create_session(cli: &Cli, cwd: &std::path::Path) -> Result<Sessio
 }
 
 pub async fn run_headless(cli: Cli) -> Result<()> {
-    let cwd = cli.resolved_cwd();
     let client = Client::new();
-    let auth = resolve_auth(&client, cli.provider.as_deref()).await?;
-    let mut session = load_or_create_session(&cli, &cwd)?;
-    let mode = cli.effective_mode();
-
-    if mode == RunMode::Rpc {
-        return run_rpc_loop(cli, client, auth, cwd, session).await;
+    let mut cfg = AgentConfig {
+        auth: resolve_auth(&client, cli.provider.as_deref()).await?,
+        client,
+        model: cli.model.clone(),
+        thinking: cli.thinking.clone(),
+        context: ContextMode::from_str(&cli.context),
+        cwd: cli.resolved_cwd(),
+    };
+    let models = fetch_models(&cfg.client, &cfg.auth).await;
+    if !models.is_empty()
+        && !models.iter().any(|m| m.id == cfg.model && !m.supported_efforts.is_empty())
+    {
+        cfg.thinking = "off".into();
     }
-
-    let prompt = cli
-        .initial_prompt()
-        .ok_or_else(|| anyhow::anyhow!("No prompt provided for {:?} mode", mode))?;
-
-    run_single_prompt(
-        &client,
-        &auth,
-        &cli.model,
-        &cli.thinking,
-        ContextMode::from_str(&cli.context),
-        &cwd,
-        &mut session,
-        prompt,
-        mode == RunMode::Json,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_single_prompt(
-    client: &Client,
-    auth: &crate::auth::ResolvedAuth,
-    model: &str,
-    thinking: &str,
-    context_mode: ContextMode,
-    cwd: &std::path::Path,
-    session: &mut Session,
-    prompt: String,
-    json_mode: bool,
-) -> Result<()> {
-    session.append_message(SessionMessage::User {
-        content: prompt,
-        timestamp: Utc::now().timestamp_millis(),
-    })?;
-    let history = session.branch_messages();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let handle = tokio::spawn(run_agent_loop(
-        client.clone(),
-        auth.clone(),
-        model.to_string(),
-        thinking.to_string(),
-        context_mode,
-        cwd.to_path_buf(),
-        history,
-        cancel,
-        tx,
-    ));
-
-    let mut stdout = io::stdout();
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            AgentEvent::TextDelta(t) => {
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "text_delta", "delta": t}))?;
-                } else {
-                    write!(stdout, "{t}")?;
-                }
-                stdout.flush()?;
-            }
-            AgentEvent::ThinkingDelta(t) => {
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "thinking_delta", "delta": t}))?;
-                    stdout.flush()?;
-                }
-            }
-            AgentEvent::ToolStart { id, name, args } => {
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "tool_start", "id": id, "name": name, "args": args}))?;
-                    stdout.flush()?;
-                }
-            }
-            AgentEvent::ToolDone { id, name, output, diff, is_error } => {
-                let _ = session.append_message(SessionMessage::ToolResult {
-                    tool_call_id: id.clone(),
-                    tool_name: name.clone(),
-                    content: output.clone(),
-                    diff: diff.clone(),
-                    is_error,
-                    timestamp: Utc::now().timestamp_millis(),
-                });
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "tool_done", "id": id, "name": name, "isError": is_error, "output": output}))?;
-                    stdout.flush()?;
-                }
-            }
-            AgentEvent::AssistantMessage(msg) => {
-                let _ = session.append_message(msg);
-            }
-            AgentEvent::Error(err) => {
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "error", "message": err}))?;
-                } else {
-                    eprintln!("\nError: {err}");
-                }
-            }
-            AgentEvent::Done => {
-                if json_mode {
-                    writeln!(stdout, "{}", json!({"type": "done"}))?;
-                } else {
-                    writeln!(stdout)?;
-                }
-                stdout.flush()?;
-                break;
-            }
+    let mut session = load_or_create_session(&cli, &cfg.cwd)?;
+    match cli.effective_mode() {
+        RunMode::Rpc => run_rpc(&cli, &cfg, session, models.len()).await,
+        mode => {
+            let prompt = cli.initial_prompt().context("no prompt given")?;
+            run_prompt(&cfg, &mut session, &prompt, mode == RunMode::Json).await
         }
     }
-    let _ = handle.await;
+}
+
+/// Runs one prompt and saves each message to the session. Prints the reply text, or one JSON
+/// event per line.
+async fn run_prompt(
+    cfg: &AgentConfig,
+    session: &mut Session,
+    prompt: &str,
+    json: bool,
+) -> Result<()> {
+    let timestamp = Utc::now().timestamp_millis();
+    session.append_message(SessionMessage::User { content: prompt.into(), timestamp })?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(run_agent_loop(cfg.clone(), session.branch_messages(), cancel, tx));
+    let mut out = io::stdout();
+    while let Some(ev) = rx.recv().await {
+        let event = match &ev {
+            AgentEvent::TextDelta(t) => json!({ "type": "text_delta", "delta": t }),
+            AgentEvent::ThinkingDelta(t) => json!({ "type": "thinking_delta", "delta": t }),
+            AgentEvent::ToolStart(call) => json!({
+                "type": "tool_start", "id": call.id, "name": call.name, "args": call.arguments
+            }),
+            AgentEvent::Message(msg) => {
+                session.append_message(msg.clone())?;
+                let SessionMessage::ToolResult {
+                    tool_call_id, tool_name, content, is_error, ..
+                } = msg
+                else {
+                    continue;
+                };
+                json!({
+                    "type": "tool_done", "id": tool_call_id, "name": tool_name,
+                    "isError": is_error, "output": content
+                })
+            }
+            AgentEvent::Error(err) => json!({ "type": "error", "message": err }),
+            AgentEvent::Done => json!({ "type": "done" }),
+        };
+        match (&ev, json) {
+            (_, true) => writeln!(out, "{event}")?,
+            (AgentEvent::TextDelta(t), false) => write!(out, "{t}")?,
+            (AgentEvent::Error(err), false) => eprintln!("\nError: {err}"),
+            (AgentEvent::Done, false) => writeln!(out)?,
+            _ => {}
+        }
+        out.flush()?;
+        if matches!(ev, AgentEvent::Done) {
+            break;
+        }
+    }
+    task.await?;
     Ok(())
 }
 
-async fn run_rpc_loop(
-    cli: Cli,
-    client: Client,
-    auth: crate::auth::ResolvedAuth,
-    cwd: PathBuf,
-    mut session: Session,
-) -> Result<()> {
-    let models = fetch_models(&client, &auth).await;
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(cmd) = serde_json::from_str::<Value>(&line) else {
-            writeln!(stdout, "{}", json!({"type": "error", "message": "invalid json"}))?;
-            continue;
-        };
-        match cmd["type"].as_str().unwrap_or("") {
-            "get_state" => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({
-                        "type": "state",
-                        "sessionId": session.header.id,
-                        "model": cli.model,
-                        "provider": auth.provider,
-                        "thinking": cli.thinking,
-                        "modelsCount": models.len(),
-                        "messages": session.branch_messages().len(),
-                    })
-                )?;
-                stdout.flush()?;
+/// Reads one JSON command per line on stdin: get_state, new_session, or prompt.
+async fn run_rpc(cli: &Cli, cfg: &AgentConfig, mut session: Session, models: usize) -> Result<()> {
+    for line in io::stdin().lock().lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+        let cmd: Value = serde_json::from_str(&line).unwrap_or_default();
+        let reply = match cmd["type"].as_str() {
+            Some("get_state") => json!({
+                "type": "state", "sessionId": session.header.id, "model": cfg.model,
+                "provider": cfg.auth.provider, "thinking": cfg.thinking, "modelsCount": models,
+                "messages": session.branch_messages().len(),
+            }),
+            Some("new_session") => {
+                session = Session::new(&cfg.cwd, !cli.no_session)?;
+                json!({ "type": "session_created", "sessionId": session.header.id })
             }
-            "new_session" => {
-                session = Session::new(&cwd, !cli.no_session)?;
-                writeln!(stdout, "{}", json!({"type": "session_created", "sessionId": session.header.id}))?;
-                stdout.flush()?;
-            }
-            "prompt" => {
+            Some("prompt") => {
                 if let Some(msg) = cmd["message"].as_str() {
-                    run_single_prompt(
-                        &client,
-                        &auth,
-                        &cli.model,
-                        &cli.thinking,
-                        ContextMode::from_str(&cli.context),
-                        &cwd,
-                        &mut session,
-                        msg.to_string(),
-                        true,
-                    )
-                    .await?;
+                    run_prompt(cfg, &mut session, msg, true).await?;
                 }
+                continue;
             }
-            other => {
-                writeln!(stdout, "{}", json!({"type": "error", "message": format!("unknown rpc command: {other}")}))?;
-                stdout.flush()?;
+            None if cmd.is_null() => json!({ "type": "error", "message": "invalid json" }),
+            _ => {
+                json!({ "type": "error", "message": format!("unknown command {}", cmd["type"]) })
             }
-        }
+        };
+        println!("{reply}");
     }
     Ok(())
 }

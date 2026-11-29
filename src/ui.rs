@@ -10,11 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-use crate::agent::{AgentEvent, run_agent_loop};
-use crate::auth::{
-    ContextMode, ModelInfo, ResolvedAuth, default_models, fetch_models, fmt_aic,
-    fmt_context_tokens, resolve_auth,
-};
+use crate::agent::{AgentConfig, AgentEvent, run_agent_loop};
+use crate::auth::{ContextMode, ModelInfo, ResolvedAuth, fetch_models, resolve_auth};
 use crate::cli::{Cli, load_or_create_session};
 use crate::session::{EntryPayload, Session, SessionMessage, SessionSummary};
 use crate::theme::Theme;
@@ -109,11 +106,8 @@ impl QuarkView {
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let client = Client::new();
         let cwd = cli.resolved_cwd();
-        let workspace_name = cwd
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("workspace")
-            .to_string();
+        let workspace_name =
+            cwd.file_name().and_then(|n| n.to_str()).unwrap_or("workspace").to_string();
         let git_branch = detect_git_branch(&cwd);
         let theme = Theme::by_name(&cli.theme);
         let session = load_or_create_session(&cli, &cwd)
@@ -140,7 +134,7 @@ impl QuarkView {
             auth: None,
             auth_label: "Connecting...".into(),
             auth_connected: false,
-            models: default_models("github-copilot"),
+            models: Vec::new(),
             model_id: cli.model,
             thinking_level: cli.thinking,
             context_mode: ContextMode::from_str(&cli.context),
@@ -233,10 +227,7 @@ impl QuarkView {
             .filter(|m| !m.supported_efforts.is_empty())
             .map(|m| m.supported_efforts.iter().map(String::as_str).collect())
             .unwrap_or_else(|| THINKING_LEVELS.to_vec());
-        let pos = levels
-            .iter()
-            .position(|&l| l == self.thinking_level)
-            .unwrap_or(0);
+        let pos = levels.iter().position(|&l| l == self.thinking_level).unwrap_or(0);
         self.thinking_level = levels[(pos + 1) % levels.len()].to_string();
         let _ = self.session.append(EntryPayload::ThinkingLevelChange {
             thinking_level: self.thinking_level.clone(),
@@ -248,21 +239,16 @@ impl QuarkView {
         if self.models.is_empty() {
             return;
         }
-        let pos = self
-            .models
-            .iter()
-            .position(|m| m.id == self.model_id)
-            .unwrap_or(0);
+        let pos = self.models.iter().position(|m| m.id == self.model_id).unwrap_or(0);
         let next = self.models[(pos + 1) % self.models.len()].clone();
-        self.select_model(next.provider, next.id, cx);
+        self.select_model(next.id, cx);
     }
 
-    fn select_model(&mut self, provider: String, id: String, cx: &mut Context<Self>) {
+    fn select_model(&mut self, id: String, cx: &mut Context<Self>) {
         self.model_id = id.clone();
-        let _ = self.session.append(EntryPayload::ModelChange {
-            provider,
-            model_id: id,
-        });
+        let provider =
+            self.auth.as_ref().map_or_else(|| "github-copilot".into(), |a| a.provider.clone());
+        let _ = self.session.append(EntryPayload::ModelChange { provider, model_id: id });
         self.overlay = None;
         cx.notify();
     }
@@ -324,17 +310,15 @@ impl QuarkView {
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let history = self.session.branch_messages();
-        self.rt.spawn(run_agent_loop(
-            self.client.clone(),
+        let cfg = AgentConfig {
+            client: self.client.clone(),
             auth,
-            self.model_id.clone(),
-            self.thinking_level.clone(),
-            self.context_mode,
-            self.cwd.clone(),
-            history,
-            self.cancel_flag.clone(),
-            tx,
-        ));
+            model: self.model_id.clone(),
+            thinking: self.thinking_level.clone(),
+            context: self.context_mode,
+            cwd: self.cwd.clone(),
+        };
+        self.rt.spawn(run_agent_loop(cfg, history, self.cancel_flag.clone(), tx));
 
         cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
@@ -343,24 +327,12 @@ impl QuarkView {
                     match ev {
                         AgentEvent::TextDelta(t) => this.stream_text.push_str(&t),
                         AgentEvent::ThinkingDelta(t) => this.stream_thinking.push_str(&t),
-                        AgentEvent::ToolStart { name, args, .. } => {
-                            this.active_tool = Some(LiveTool {
-                                name,
-                                args_preview: compact_args(&args),
-                            });
+                        AgentEvent::ToolStart(call) => {
+                            let args_preview = compact_args(&call.arguments);
+                            this.active_tool = Some(LiveTool { name: call.name, args_preview });
                         }
-                        AgentEvent::ToolDone { id, name, output, diff, is_error } => {
+                        AgentEvent::Message(msg) => {
                             this.active_tool = None;
-                            let _ = this.session.append_message(SessionMessage::ToolResult {
-                                tool_call_id: id,
-                                tool_name: name,
-                                content: output,
-                                diff,
-                                is_error,
-                                timestamp: Utc::now().timestamp_millis(),
-                            });
-                        }
-                        AgentEvent::AssistantMessage(msg) => {
                             this.stream_text.clear();
                             this.stream_thinking.clear();
                             let _ = this.session.append_message(msg);
@@ -388,10 +360,7 @@ impl QuarkView {
     fn run_inline_bash(&mut self, command: String, cx: &mut Context<Self>) {
         let cwd = self.cwd.clone();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.active_tool = Some(LiveTool {
-            name: "bash".into(),
-            args_preview: command.clone(),
-        });
+        self.active_tool = Some(LiveTool { name: "bash".into(), args_preview: command.clone() });
         cx.notify();
 
         let cmd_clone = command.clone();
@@ -433,8 +402,7 @@ impl QuarkView {
                 if arg.is_empty() {
                     self.overlay = Some(Overlay::Model);
                 } else {
-                    let prov = self.auth.as_ref().map(|a| a.provider.clone()).unwrap_or_else(|| "github-copilot".into());
-                    self.select_model(prov, arg.to_string(), cx);
+                    self.select_model(arg.to_string(), cx);
                 }
             }
             "context" => {
@@ -466,19 +434,25 @@ impl QuarkView {
                 if arg.is_empty() {
                     self.notice("Usage: /name <thread title>", true);
                 } else {
-                    let _ = self.session.append(EntryPayload::SessionInfo { name: arg.to_string() });
+                    let _ =
+                        self.session.append(EntryPayload::SessionInfo { name: arg.to_string() });
                 }
             }
             "session" => {
                 let usage = self.session.usage_totals();
-                let path = self.session.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "ephemeral".into());
+                let path = self
+                    .session
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "ephemeral".into());
                 let cost = self
                     .active_model()
                     .map(|m| {
                         format!(
                             ", {} AIC (${:.4})",
                             fmt_aic(m.cost_aic(usage.input, usage.output, self.context_mode)),
-                            m.cost_usd(usage.input, usage.output, self.context_mode)
+                            m.cost_aic(usage.input, usage.output, self.context_mode) / 100.0
                         )
                     })
                     .unwrap_or_default();
@@ -512,11 +486,16 @@ impl QuarkView {
                     first_kept_entry_id: first_kept,
                     tokens_before: usage.total_tokens,
                 });
-                self.notice(format!("Compaction boundary recorded at {} tokens.", usage.total_tokens), false);
+                self.notice(
+                    format!("Compaction boundary recorded at {} tokens.", usage.total_tokens),
+                    false,
+                );
             }
             "copy" => {
                 let last = self.session.branch_messages().into_iter().rev().find_map(|m| match m {
-                    SessionMessage::Assistant { content, .. } if !content.is_empty() => Some(content),
+                    SessionMessage::Assistant { content, .. } if !content.is_empty() => {
+                        Some(content)
+                    }
                     _ => None,
                 });
                 if let Some(text) = last {
@@ -530,12 +509,19 @@ impl QuarkView {
                 self.theme = match arg {
                     "light" => Theme::light(),
                     "dark" => Theme::dark(),
-                    _ => if self.theme.is_dark { Theme::light() } else { Theme::dark() },
+                    _ => {
+                        if self.theme.is_dark {
+                            Theme::light()
+                        } else {
+                            Theme::dark()
+                        }
+                    }
                 };
             }
             "settings" => self.overlay = Some(Overlay::Settings),
             "hotkeys" => self.overlay = Some(Overlay::Hotkeys),
-            "login" => self.notice(format!("Connected provider: {}", self.auth_label), !self.auth_connected),
+            "login" => self
+                .notice(format!("Connected provider: {}", self.auth_label), !self.auth_connected),
             "quit" | "exit" => cx.quit(),
             other => self.notice(format!("Unknown command /{other}"), true),
         }
@@ -620,7 +606,8 @@ impl QuarkView {
             }
             "tab" => {
                 if let Some(prefix) = self.input.strip_prefix('/')
-                    && let Some((name, _)) = SLASH_COMMANDS.iter().find(|(n, _)| n.starts_with(prefix))
+                    && let Some((name, _)) =
+                        SLASH_COMMANDS.iter().find(|(n, _)| n.starts_with(prefix))
                 {
                     self.input = format!("/{name} ");
                 }
@@ -680,57 +667,48 @@ impl QuarkView {
                     .items_center()
                     .justify_between()
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(quark_mark(t, 18.0))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink)
-                                    .child("Quark"),
-                            ),
+                        div().flex().items_center().gap_2().child(quark_mark(t, 18.0)).child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink)
+                                .child("Quark"),
+                        ),
                     )
-                    .child(
-                        ghost_btn("sb-collapse", "«", t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_open = false;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(ghost_btn("sb-collapse", "«", t).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.sidebar_open = false;
+                            cx.notify();
+                        },
+                    ))),
             )
             // New thread button
             .child(
-                div()
-                    .px_3()
-                    .pb_3()
-                    .child(
-                        div()
-                            .id("new-thread-btn")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_lg()
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.hairline)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(t.surface_hover).border_color(t.hairline_strong))
-                            .active(move |s| s.bg(t.surface_active))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(t.ink)
-                                    .child("+  New thread"),
-                            )
-                            .child(keycap("^N", t))
-                            .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
-                    ),
+                div().px_3().pb_3().child(
+                    div()
+                        .id("new-thread-btn")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_lg()
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.hairline)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.surface_hover).border_color(t.hairline_strong))
+                        .active(move |s| s.bg(t.surface_active))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.ink)
+                                .child("+  New thread"),
+                        )
+                        .child(keycap("^N", t))
+                        .on_click(cx.listener(|this, _, _, cx| this.new_thread(cx))),
+                ),
             )
             // Thread list
             .child(
@@ -783,12 +761,18 @@ impl QuarkView {
                                     .gap_2()
                                     .min_w_0()
                                     .when(is_active, |d| {
-                                        d.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(t.accent))
+                                        d.child(
+                                            div().w(px(5.0)).h(px(5.0)).rounded_full().bg(t.accent),
+                                        )
                                     })
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(if is_active { t.ink } else { t.ink_secondary })
+                                            .text_color(if is_active {
+                                                t.ink
+                                            } else {
+                                                t.ink_secondary
+                                            })
                                             .child(label),
                                     ),
                             )
@@ -829,12 +813,7 @@ impl QuarkView {
                                     .child(self.workspace_name.clone()),
                             )
                             .when_some(self.git_branch.clone(), |el, br| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.ink_muted)
-                                        .child(br),
-                                )
+                                el.child(div().text_xs().text_color(t.ink_muted).child(br))
                             }),
                     )
                     .child(
@@ -886,12 +865,12 @@ impl QuarkView {
                     .items_center()
                     .gap_2p5()
                     .when(!self.sidebar_open, |el| {
-                        el.child(
-                            ghost_btn("sb-open", "»", t).on_click(cx.listener(|this, _, _, cx| {
+                        el.child(ghost_btn("sb-open", "»", t).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.sidebar_open = true;
                                 cx.notify();
-                            })),
-                        )
+                            },
+                        )))
                     })
                     .child(
                         div()
@@ -918,28 +897,29 @@ impl QuarkView {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        ghost_btn("tb-tree", "Branches", t).on_click(cx.listener(|this, _, _, cx| {
+                    .child(ghost_btn("tb-tree", "Branches", t).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.overlay = Some(Overlay::Tree);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        ghost_btn("tb-keys", "Shortcuts", t).on_click(cx.listener(|this, _, _, cx| {
+                        },
+                    )))
+                    .child(ghost_btn("tb-keys", "Shortcuts", t).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.overlay = Some(Overlay::Hotkeys);
                             cx.notify();
-                        })),
-                    )
-                    .child(
-                        ghost_btn("tb-settings", "Settings", t).on_click(cx.listener(|this, _, _, cx| {
+                        },
+                    )))
+                    .child(ghost_btn("tb-settings", "Settings", t).on_click(cx.listener(
+                        |this, _, _, cx| {
                             this.overlay = Some(Overlay::Settings);
                             cx.notify();
-                        })),
-                    )
+                        },
+                    )))
                     .child(
                         ghost_btn("tb-theme", if t.is_dark { "Light" } else { "Dark" }, t)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme = if this.theme.is_dark { Theme::light() } else { Theme::dark() };
+                                this.theme =
+                                    if this.theme.is_dark { Theme::light() } else { Theme::dark() };
                                 cx.notify();
                             })),
                     ),
@@ -990,52 +970,40 @@ impl QuarkView {
                             .text_color(t.ink)
                             .child("What are we building?"),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.ink_muted)
-                            .child(format!("{}  ·  {}  ·  {}", self.workspace_name, branch, self.model_id)),
-                    ),
+                    .child(div().text_xs().text_color(t.ink_muted).child(format!(
+                        "{}  ·  {}  ·  {}",
+                        self.workspace_name, branch, self.model_id
+                    ))),
             )
-            .child(
-                div()
-                    .flex()
-                    .w_full()
-                    .gap_3()
-                    .mt_4()
-                    .children(starters.into_iter().enumerate().map(|(i, (title, desc, prompt))| {
-                        let prompt = prompt.to_string();
-                        div()
-                            .id(ElementId::Name(format!("card-{i}").into()))
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .p_3p5()
-                            .cursor_pointer()
-                            .child(squircle_backdrop(t.surface, Some(t.hairline), 16.0))
-                            .hover(move |s| s.opacity(0.92))
-                            .active(move |s| s.opacity(0.84))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.ink)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.ink_muted)
-                                    .child(desc),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.submit_text(prompt.clone(), cx);
-                            }))
-                    })),
-            )
+            .child(div().flex().w_full().gap_3().mt_4().children(
+                starters.into_iter().enumerate().map(|(i, (title, desc, prompt))| {
+                    let prompt = prompt.to_string();
+                    div()
+                        .id(ElementId::Name(format!("card-{i}").into()))
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .p_3p5()
+                        .cursor_pointer()
+                        .child(squircle_backdrop(t.surface, Some(t.hairline), 16.0))
+                        .hover(move |s| s.opacity(0.92))
+                        .active(move |s| s.opacity(0.84))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.ink)
+                                .child(title),
+                        )
+                        .child(div().text_xs().text_color(t.ink_muted).child(desc))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.submit_text(prompt.clone(), cx);
+                        }))
+                }),
+            ))
     }
 
     fn render_message(&self, msg: &SessionMessage) -> AnyElement {
@@ -1058,14 +1026,7 @@ impl QuarkView {
                 )
                 .into_any_element(),
 
-            SessionMessage::Assistant {
-                content,
-                thinking,
-                tool_calls,
-                model,
-                usage,
-                ..
-            } => {
+            SessionMessage::Assistant { content, thinking, tool_calls, model, usage, .. } => {
                 let mut col = div().flex().flex_col().gap_2p5().w_full().py_1();
 
                 if self.show_thinking && !thinking.is_empty() {
@@ -1086,46 +1047,34 @@ impl QuarkView {
                 }
 
                 if !tool_calls.is_empty() {
-                    col = col.child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .children(tool_calls.iter().map(|tc| {
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_md()
-                                    .bg(t.surface)
-                                    .border_1()
-                                    .border_color(t.hairline)
-                                    .text_xs()
-                                    .text_color(t.ink_muted)
-                                    .child(format!("{} {}", tc.name, compact_args(&tc.arguments)))
-                            })),
-                    );
+                    col = col.child(div().flex().flex_wrap().gap_1p5().children(
+                        tool_calls.iter().map(|tc| {
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.hairline)
+                                .text_xs()
+                                .text_color(t.ink_muted)
+                                .child(format!("{} {}", tc.name, compact_args(&tc.arguments)))
+                        }),
+                    ));
                 }
 
                 if usage.total_tokens > 0 && !content.is_empty() {
-                    col = col.child(
-                        div()
-                            .pt_0p5()
-                            .text_xs()
-                            .text_color(t.ink_muted)
-                            .child(format!("{model}  ·  {} in · {} out", usage.input, usage.output)),
-                    );
+                    col =
+                        col.child(div().pt_0p5().text_xs().text_color(t.ink_muted).child(format!(
+                            "{model}  ·  {} in · {} out",
+                            usage.input, usage.output
+                        )));
                 }
 
                 col.into_any_element()
             }
 
-            SessionMessage::ToolResult {
-                tool_name,
-                content,
-                diff,
-                is_error,
-                ..
-            } => {
+            SessionMessage::ToolResult { tool_name, content, diff, is_error, .. } => {
                 let dot_color = if *is_error { t.error } else { t.success };
                 let line_count = content.lines().count();
                 let mut card = div()
@@ -1144,9 +1093,7 @@ impl QuarkView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .when(self.expand_tools, |el| {
-                                el.border_b_1().border_color(t.hairline)
-                            })
+                            .when(self.expand_tools, |el| el.border_b_1().border_color(t.hairline))
                             .child(
                                 div()
                                     .flex()
@@ -1161,28 +1108,28 @@ impl QuarkView {
                                             .child(tool_title(tool_name)),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.ink_muted)
-                                    .child(if *is_error {
-                                        "failed".into()
-                                    } else {
-                                        format!("{line_count} {}", if line_count == 1 { "line" } else { "lines" })
-                                    }),
-                            ),
+                            .child(div().text_xs().text_color(t.ink_muted).child(if *is_error {
+                                "failed".into()
+                            } else {
+                                format!(
+                                    "{line_count} {}",
+                                    if line_count == 1 { "line" } else { "lines" }
+                                )
+                            })),
                     );
 
                 if self.expand_tools {
                     if let Some(diff_text) = diff {
                         card = card.child(render_diff(diff_text, t));
                     } else {
-                        let preview: String = content.lines().take(14).collect::<Vec<_>>().join("\n");
+                        let preview: String =
+                            content.lines().take(14).collect::<Vec<_>>().join("\n");
                         card = card.child(
                             div()
                                 .px_3()
                                 .py_2()
-                                .bg(t.code_bg).font_family(MONO)
+                                .bg(t.code_bg)
+                                .font_family(MONO)
                                 .text_xs()
                                 .text_color(t.ink_secondary)
                                 .child(preview),
@@ -1192,17 +1139,13 @@ impl QuarkView {
                 card.into_any_element()
             }
 
-            SessionMessage::BashExecution {
-                command,
-                output,
-                exit_code,
-                ..
-            } => div()
+            SessionMessage::BashExecution { command, output, exit_code, .. } => div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .rounded_lg()
-                .bg(t.code_bg).font_family(MONO)
+                .bg(t.code_bg)
+                .font_family(MONO)
                 .border_1()
                 .border_color(t.hairline)
                 .overflow_hidden()
@@ -1259,12 +1202,7 @@ impl QuarkView {
         let slash_matches: Vec<(&str, &str)> = if let Some(prefix) = self.input.strip_prefix('/')
             && !prefix.contains(' ')
         {
-            SLASH_COMMANDS
-                .iter()
-                .copied()
-                .filter(|(n, _)| n.starts_with(prefix))
-                .take(6)
-                .collect()
+            SLASH_COMMANDS.iter().copied().filter(|(n, _)| n.starts_with(prefix)).take(6).collect()
         } else {
             Vec::new()
         };
@@ -1272,14 +1210,13 @@ impl QuarkView {
         let is_shell = self.input.starts_with('!');
         let usage = self.session.usage_totals();
         let active_m = self.active_model();
-        let ctx_window = active_m
-            .map(|m| m.active_context_window(self.context_mode))
-            .unwrap_or(200_000);
+        let ctx_window =
+            active_m.map(|m| m.active_context_window(self.context_mode)).unwrap_or(200_000);
         let pct = ((usage.total_tokens as f64 / ctx_window.max(1) as f64) * 100.0).min(100.0);
-        let has_long = active_m.map(|m| m.has_long_context()).unwrap_or(false);
+        let has_long = active_m.map(|m| m.long_tier.is_some()).unwrap_or(false);
         let ctx_pill_label = format!(
             "{} · {}",
-            self.context_mode.label(),
+            if self.context_mode == ContextMode::Long { "Long" } else { "Short" },
             fmt_context_tokens(ctx_window)
         );
         let think_dot = t.thinking_color(&self.thinking_level);
@@ -1291,31 +1228,27 @@ impl QuarkView {
             t.hairline_strong
         };
 
-        div()
-            .w_full()
-            .px_6()
-            .pb_5()
-            .pt_2()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.0))
-                    .mx_auto()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    // Anchored slash command popover
-                    .when(!slash_matches.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .relative()
-                                .p_1p5()
-                                .shadow_md()
-                                .child(squircle_backdrop(t.surface, Some(t.hairline_strong), 16.0))
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .children(slash_matches.into_iter().enumerate().map(|(i, (name, desc))| {
+        div().w_full().px_6().pb_5().pt_2().child(
+            div()
+                .w_full()
+                .max_w(px(760.0))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .gap_2()
+                // Anchored slash command popover
+                .when(!slash_matches.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .relative()
+                            .p_1p5()
+                            .shadow_md()
+                            .child(squircle_backdrop(t.surface, Some(t.hairline_strong), 16.0))
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(slash_matches.into_iter().enumerate().map(
+                                |(i, (name, desc))| {
                                     div()
                                         .id(ElementId::Name(format!("sc-{i}").into()))
                                         .flex()
@@ -1339,165 +1272,194 @@ impl QuarkView {
                                             let text = std::mem::take(&mut this.input);
                                             this.submit_text(text, cx);
                                         }))
-                                })),
+                                },
+                            )),
+                    )
+                })
+                // Composer with superellipse corners
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .shadow_md()
+                        .child(squircle_backdrop(t.composer_bg, Some(composer_border), 20.0))
+                        // Input text area
+                        .child(
+                            div()
+                                .min_h(px(46.0))
+                                .px_4()
+                                .pt_3()
+                                .pb_2()
+                                .text_sm()
+                                .text_color(if self.input.is_empty() { t.ink_muted } else { t.ink })
+                                .child(if self.input.is_empty() {
+                                    "Ask Quark to inspect, edit, or run commands...".to_string()
+                                } else {
+                                    format!("{}▎", self.input)
+                                }),
                         )
-                    })
-                    // Composer with superellipse corners
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .shadow_md()
-                            .child(squircle_backdrop(t.composer_bg, Some(composer_border), 20.0))
-                            // Input text area
-                            .child(
-                                div()
-                                    .min_h(px(46.0))
-                                    .px_4()
-                                    .pt_3()
-                                    .pb_2()
-                                    .text_sm()
-                                    .text_color(if self.input.is_empty() { t.ink_muted } else { t.ink })
-                                    .child(if self.input.is_empty() {
-                                        "Ask Quark to inspect, edit, or run commands...".to_string()
-                                    } else {
-                                        format!("{}▎", self.input)
-                                    }),
-                            )
-                            // Integrated bottom option bar: Model | Context Window | Effort | Live AIC & Cost | Send
-                            .child(
-                                div()
-                                    .px_3()
-                                    .pb_2p5()
-                                    .pt_1()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                ghost_btn("cmp-model", &format!("{} ▾", self.model_id), t)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.overlay = Some(Overlay::Model);
-                                                        cx.notify();
-                                                    })),
+                        // Bottom bar: model, context window, effort, live cost, send
+                        .child(
+                            div()
+                                .px_3()
+                                .pb_2p5()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            ghost_btn(
+                                                "cmp-model",
+                                                &format!("{} ▾", self.model_id),
+                                                t,
                                             )
-                                            .child(
-                                                div()
-                                                    .id("cmp-ctx")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .bg(if self.context_mode == ContextMode::Long && has_long {
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.overlay = Some(Overlay::Model);
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cmp-ctx")
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .bg(
+                                                    if self.context_mode == ContextMode::Long
+                                                        && has_long
+                                                    {
                                                         t.accent_soft
                                                     } else {
                                                         t.composer_bg
-                                                    })
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(t.surface_hover))
-                                                    .active(move |s| s.bg(t.surface_active))
-                                                    .text_xs()
-                                                    .text_color(if self.context_mode == ContextMode::Long && has_long {
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(t.surface_hover))
+                                                .active(move |s| s.bg(t.surface_active))
+                                                .text_xs()
+                                                .text_color(
+                                                    if self.context_mode == ContextMode::Long
+                                                        && has_long
+                                                    {
                                                         t.accent
                                                     } else {
                                                         t.ink_secondary
-                                                    })
-                                                    .child(ctx_pill_label)
-                                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_context_mode(cx))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("cmp-think")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(t.surface_hover))
-                                                    .active(move |s| s.bg(t.surface_active))
-                                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(think_dot))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(t.ink_secondary)
-                                                            .child(self.thinking_level.clone()),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_thinking(cx))),
-                                            )
-                                            .when(is_shell, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py_0p5()
-                                                        .rounded_sm()
-                                                        .bg(t.diff_add_bg)
-                                                        .text_xs()
-                                                        .text_color(t.success)
-                                                        .child("shell"),
+                                                    },
                                                 )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2p5()
-                                            .when(usage.total_tokens > 0, |el| {
-                                                el.child(
+                                                .child(ctx_pill_label)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_context_mode(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cmp-think")
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(t.surface_hover))
+                                                .active(move |s| s.bg(t.surface_active))
+                                                .child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(think_dot),
+                                                )
+                                                .child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(t.ink_muted)
-                                                        .child(format!("{pct:.1}% context")),
+                                                        .text_color(t.ink_secondary)
+                                                        .child(self.thinking_level.clone()),
                                                 )
-                                            })
-                                            .child(if self.streaming {
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cycle_thinking(cx)
+                                                })),
+                                        )
+                                        .when(is_shell, |el| {
+                                            el.child(
                                                 div()
-                                                    .id("stop-btn")
-                                                    .relative()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.opacity(0.9))
-                                                    .child(squircle_backdrop(t.diff_del_bg, Some(t.error), 10.0))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(t.diff_add_bg)
                                                     .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(t.error)
-                                                    .child("Stop")
-                                                    .on_click(cx.listener(|this, _, _, _| {
-                                                        this.cancel_flag.store(true, Ordering::Relaxed);
-                                                    }))
-                                            } else {
+                                                    .text_color(t.success)
+                                                    .child("shell"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .when(usage.total_tokens > 0, |el| {
+                                            el.child(
                                                 div()
-                                                    .id("send-btn")
-                                                    .relative()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.opacity(0.9))
-                                                    .active(move |s| s.opacity(0.8))
-                                                    .child(squircle_backdrop(t.accent, None, 10.0))
                                                     .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(t.accent_ink)
-                                                    .child("Send ↵")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        let text = std::mem::take(&mut this.input);
-                                                        this.submit_text(text, cx);
-                                                    }))
-                                            }),
-                                    ),
-                            ),
-                    ),
-            )
+                                                    .text_color(t.ink_muted)
+                                                    .child(format!("{pct:.1}% context")),
+                                            )
+                                        })
+                                        .child(if self.streaming {
+                                            div()
+                                                .id("stop-btn")
+                                                .relative()
+                                                .px_3()
+                                                .py_1()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.opacity(0.9))
+                                                .child(squircle_backdrop(
+                                                    t.diff_del_bg,
+                                                    Some(t.error),
+                                                    10.0,
+                                                ))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.error)
+                                                .child("Stop")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.cancel_flag.store(true, Ordering::Relaxed);
+                                                }))
+                                        } else {
+                                            div()
+                                                .id("send-btn")
+                                                .relative()
+                                                .px_3()
+                                                .py_1()
+                                                .cursor_pointer()
+                                                .hover(move |s| s.opacity(0.9))
+                                                .active(move |s| s.opacity(0.8))
+                                                .child(squircle_backdrop(t.accent, None, 10.0))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.accent_ink)
+                                                .child("Send ↵")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let text = std::mem::take(&mut this.input);
+                                                    this.submit_text(text, cx);
+                                                }))
+                                        }),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn render_overlay(&self, overlay: Overlay, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1544,7 +1506,11 @@ impl QuarkView {
                                         .cursor_pointer()
                                         .bg(if !is_long { t.surface_active } else { t.canvas })
                                         .text_xs()
-                                        .font_weight(if !is_long { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .font_weight(if !is_long {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
                                         .text_color(if !is_long { t.ink } else { t.ink_muted })
                                         .child("Short context")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1561,7 +1527,11 @@ impl QuarkView {
                                         .cursor_pointer()
                                         .bg(if is_long { t.accent_soft } else { t.canvas })
                                         .text_xs()
-                                        .font_weight(if is_long { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .font_weight(if is_long {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
                                         .text_color(if is_long { t.accent } else { t.ink_muted })
                                         .child("Long context (1M)")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1585,7 +1555,7 @@ impl QuarkView {
                     .unwrap_or_else(|| THINKING_LEVELS.iter().map(|s| s.to_string()).collect());
                 let active_rate = self
                     .active_model()
-                    .map(|m| m.format_tier_rate(self.context_mode))
+                    .map(|m| format_tier_rate(m, self.context_mode))
                     .unwrap_or_default();
                 body = body.child(
                     div()
@@ -1602,7 +1572,9 @@ impl QuarkView {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(div().pr_1().text_xs().text_color(t.ink_muted).child("Effort"))
+                                .child(
+                                    div().pr_1().text_xs().text_color(t.ink_muted).child("Effort"),
+                                )
                                 .children(efforts.into_iter().enumerate().map(|(i, level)| {
                                     let active = level == self.thinking_level;
                                     let dot = t.thinking_color(&level);
@@ -1621,14 +1593,20 @@ impl QuarkView {
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(if active { t.ink } else { t.ink_muted })
+                                                .text_color(if active {
+                                                    t.ink
+                                                } else {
+                                                    t.ink_muted
+                                                })
                                                 .child(level.clone()),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.thinking_level = level.clone();
-                                            let _ = this.session.append(EntryPayload::ThinkingLevelChange {
-                                                thinking_level: level.clone(),
-                                            });
+                                            let _ = this.session.append(
+                                                EntryPayload::ThinkingLevelChange {
+                                                    thinking_level: level.clone(),
+                                                },
+                                            );
                                             cx.notify();
                                         }))
                                 })),
@@ -1638,85 +1616,89 @@ impl QuarkView {
 
                 for (i, m) in self.models.iter().take(16).enumerate() {
                     let active = m.id == self.model_id;
-                    let prov = m.provider.clone();
                     let id = m.id.clone();
                     let ctx_str = fmt_context_tokens(m.active_context_window(self.context_mode));
-                    let rate_str = m.format_tier_rate(self.context_mode);
+                    let rate_str = format_tier_rate(m, self.context_mode);
                     let ratio_badge = if is_long {
-                        m.long_price_ratio().map(|r| format!("{r:.1}x"))
+                        long_price_ratio(m).map(|r| format!("{r:.1}x"))
                     } else {
                         None
                     };
-                    body = body.child(
-                        div()
-                            .id(ElementId::Name(format!("m-{i}").into()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(if active { t.surface_active } else { t.surface })
-                            .hover(move |s| s.bg(t.surface_hover))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(if active { t.accent } else { t.hairline_strong }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                            .text_color(t.ink)
-                                            .child(m.id.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(t.canvas)
-                                            .text_xs()
-                                            .text_color(t.ink_muted)
-                                            .child(ctx_str),
-                                    )
-                                    .when_some(ratio_badge, |el, badge| {
-                                        el.child(
+                    body =
+                        body.child(
+                            div()
+                                .id(ElementId::Name(format!("m-{i}").into()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(if active { t.surface_active } else { t.surface })
+                                .hover(move |s| s.bg(t.surface_hover))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                                if active { t.accent } else { t.hairline_strong },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(t.ink)
+                                                .child(m.id.clone()),
+                                        )
+                                        .child(
                                             div()
                                                 .px_1p5()
                                                 .py_0p5()
                                                 .rounded_sm()
-                                                .bg(t.accent_soft)
+                                                .bg(t.canvas)
                                                 .text_xs()
-                                                .text_color(t.accent)
-                                                .child(badge),
+                                                .text_color(t.ink_muted)
+                                                .child(ctx_str),
                                         )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.ink_secondary)
-                                    .child(rate_str),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_model(prov.clone(), id.clone(), cx);
-                            })),
-                    );
+                                        .when_some(ratio_badge, |el, badge| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .bg(t.accent_soft)
+                                                    .text_xs()
+                                                    .text_color(t.accent)
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                                .child(div().text_xs().text_color(t.ink_secondary).child(rate_str))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_model(id.clone(), cx);
+                                })),
+                        );
                 }
             }
             Overlay::Tree => {
                 let rows = self.session.tree_rows();
                 if rows.is_empty() {
-                    body = body.child(div().px_3().py_4().text_xs().text_color(t.ink_muted).child("No entries in this thread yet."));
+                    body = body.child(
+                        div()
+                            .px_3()
+                            .py_4()
+                            .text_xs()
+                            .text_color(t.ink_muted)
+                            .child("No entries in this thread yet."),
+                    );
                 } else {
                     for (i, row) in rows.into_iter().rev().take(18).enumerate() {
                         let id = row.id.clone();
@@ -1735,7 +1717,11 @@ impl QuarkView {
                                 .hover(move |s| s.bg(t.surface_hover))
                                 .text_xs()
                                 .text_color(if row.is_active { t.ink } else { t.ink_secondary })
-                                .child(format!("{indent}{}  {}", if row.is_active { "●" } else { "○" }, row.preview))
+                                .child(format!(
+                                    "{indent}{}  {}",
+                                    if row.is_active { "●" } else { "○" },
+                                    row.preview
+                                ))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.session.switch_leaf(&id);
                                     this.overlay = None;
@@ -1747,25 +1733,36 @@ impl QuarkView {
             }
             Overlay::Settings => {
                 body = body
+                    .child(setting_row("set-theme", "Appearance", t.name, t).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.theme =
+                                if this.theme.is_dark { Theme::light() } else { Theme::dark() };
+                            cx.notify();
+                        },
+                    )))
                     .child(
-                        setting_row("set-theme", "Appearance", t.name, t).on_click(cx.listener(|this, _, _, cx| {
-                            this.theme = if this.theme.is_dark { Theme::light() } else { Theme::dark() };
+                        setting_row(
+                            "set-think",
+                            "Show reasoning trace",
+                            if self.show_thinking { "On" } else { "Off" },
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_thinking = !this.show_thinking;
                             cx.notify();
                         })),
                     )
                     .child(
-                        setting_row("set-think", "Show reasoning trace", if self.show_thinking { "On" } else { "Off" }, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_thinking = !this.show_thinking;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        setting_row("set-tools", "Expand tool output", if self.expand_tools { "Expanded" } else { "Compact" }, t)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.expand_tools = !this.expand_tools;
-                                cx.notify();
-                            })),
+                        setting_row(
+                            "set-tools",
+                            "Expand tool output",
+                            if self.expand_tools { "Expanded" } else { "Compact" },
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.expand_tools = !this.expand_tools;
+                            cx.notify();
+                        })),
                     );
             }
             Overlay::Hotkeys => {
@@ -1917,34 +1914,59 @@ impl Render for QuarkView {
                                                                 .bg(t.accent)
                                                                 .with_animation(
                                                                     "stream-pulse",
-                                                                    Animation::new(Duration::from_millis(900))
-                                                                        .repeat()
-                                                                        .with_easing(bounce(ease_in_out)),
-                                                                    |el, delta| el.opacity(0.35 + delta * 0.65),
+                                                                    Animation::new(
+                                                                        Duration::from_millis(900),
+                                                                    )
+                                                                    .repeat()
+                                                                    .with_easing(bounce(
+                                                                        ease_in_out,
+                                                                    )),
+                                                                    |el, delta| {
+                                                                        el.opacity(
+                                                                            0.35 + delta * 0.65,
+                                                                        )
+                                                                    },
                                                                 ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(t.ink_muted)
-                                                                .child(if let Some(ref tool) = self.active_tool {
-                                                                    format!("Running {} {}", tool.name, tool.args_preview)
-                                                                } else {
-                                                                    format!("Thinking with {}...", self.model_id)
-                                                                }),
+                                                                .child(
+                                                                    if let Some(ref tool) =
+                                                                        self.active_tool
+                                                                    {
+                                                                        format!(
+                                                                            "Running {} {}",
+                                                                            tool.name,
+                                                                            tool.args_preview
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Thinking with {}...",
+                                                                            self.model_id
+                                                                        )
+                                                                    },
+                                                                ),
                                                         ),
                                                 )
-                                                .when(self.show_thinking && !self.stream_thinking.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .pl_3()
-                                                            .border_l_1()
-                                                            .border_color(t.hairline_strong)
-                                                            .text_xs()
-                                                            .text_color(t.ink_muted)
-                                                            .child(self.stream_thinking.clone()),
-                                                    )
-                                                })
+                                                .when(
+                                                    self.show_thinking
+                                                        && !self.stream_thinking.is_empty(),
+                                                    |d| {
+                                                        d.child(
+                                                            div()
+                                                                .pl_3()
+                                                                .border_l_1()
+                                                                .border_color(t.hairline_strong)
+                                                                .text_xs()
+                                                                .text_color(t.ink_muted)
+                                                                .child(
+                                                                    self.stream_thinking.clone(),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
                                                 .when(!self.stream_text.is_empty(), |d| {
                                                     d.child(render_markdown(&self.stream_text, t))
                                                 }),
@@ -2085,7 +2107,51 @@ fn setting_row(id: &'static str, label: &str, value: &str, t: Theme) -> Stateful
         .hover(move |s| s.bg(t.surface_hover))
         .active(move |s| s.bg(t.surface_active))
         .child(div().text_sm().text_color(t.ink).child(label.to_string()))
-        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(t.accent).child(value.to_string()))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.accent)
+                .child(value.to_string()),
+        )
+}
+
+/// Copilot rates are AIC per 1M tokens; 100 AIC is $1.00.
+fn fmt_aic(v: f64) -> String {
+    if (v - v.round()).abs() < 0.005 {
+        format!("{}", v.round() as i64)
+    } else if v < 1.0 {
+        format!("{v:.3}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn fmt_context_tokens(tokens: usize) -> String {
+    if tokens < 1_000_000 {
+        return format!("{}k", tokens / 1000);
+    }
+    let m = tokens as f64 / 1_000_000.0;
+    if (m - m.round()).abs() < 0.01 {
+        format!("{}M", m.round() as usize)
+    } else {
+        format!("{m:.2}M")
+    }
+}
+
+fn format_tier_rate(m: &ModelInfo, mode: ContextMode) -> String {
+    let tier = m.active_tier(mode);
+    if tier.input_aic == 0.0 && tier.output_aic == 0.0 {
+        return "included".into();
+    }
+    let (i, o) = (tier.input_aic, tier.output_aic);
+    format!("{}/{} AIC (${:.2}/${:.2})", fmt_aic(i), fmt_aic(o), i / 100.0, o / 100.0)
+}
+
+/// How much more the long tier costs per input token, when it differs.
+fn long_price_ratio(m: &ModelInfo) -> Option<f64> {
+    let ratio = m.long_tier.as_ref()?.input_aic / m.default_tier.input_aic;
+    (ratio.is_finite() && (ratio - 1.0).abs() > 0.05).then_some(ratio)
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {
@@ -2130,12 +2196,8 @@ fn compact_args(args: &Value) -> String {
 }
 
 fn render_diff(diff: &str, t: Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .bg(t.code_bg).font_family(MONO)
-        .py_1()
-        .children(diff.lines().take(24).map(|line| {
+    div().flex().flex_col().bg(t.code_bg).font_family(MONO).py_1().children(
+        diff.lines().take(24).map(|line| {
             let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
                 (t.diff_add_bg, t.diff_add_fg)
             } else if line.starts_with('-') && !line.starts_with("---") {
@@ -2144,7 +2206,8 @@ fn render_diff(diff: &str, t: Theme) -> Div {
                 (t.code_bg, t.ink_muted)
             };
             div().px_3().py_0p5().bg(bg).text_xs().text_color(fg).child(line.to_string())
-        }))
+        }),
+    )
 }
 
 fn render_markdown(md: &str, t: Theme) -> Div {
@@ -2162,7 +2225,8 @@ fn render_markdown(md: &str, t: Theme) -> Div {
                         .flex_col()
                         .w_full()
                         .rounded_lg()
-                        .bg(t.code_bg).font_family(MONO)
+                        .bg(t.code_bg)
+                        .font_family(MONO)
                         .border_1()
                         .border_color(t.hairline)
                         .overflow_hidden()
@@ -2242,12 +2306,7 @@ fn render_markdown(md: &str, t: Theme) -> Div {
             );
         } else if !line.trim().is_empty() {
             col = col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_sm()
-                    .text_color(t.ink)
-                    .child(line.replace("**", "")),
+                div().w_full().min_w_0().text_sm().text_color(t.ink).child(line.replace("**", "")),
             );
         }
     }
@@ -2257,7 +2316,8 @@ fn render_markdown(md: &str, t: Theme) -> Div {
                 .px_3()
                 .py_2p5()
                 .rounded_lg()
-                .bg(t.code_bg).font_family(MONO)
+                .bg(t.code_bg)
+                .font_family(MONO)
                 .border_1()
                 .border_color(t.hairline)
                 .text_xs()

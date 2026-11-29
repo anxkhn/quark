@@ -4,22 +4,33 @@ use futures::StreamExt;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::auth::{COPILOT_HEADERS, ContextMode, ResolvedAuth, copilot_dynamic_headers};
+use crate::auth::{ContextMode, ResolvedAuth, copilot_dynamic_headers};
 use crate::session::{SessionMessage, TokenUsage, ToolCall};
 use crate::tools::{execute_tool, openai_tool_definitions};
+
+/// Everything one agent run needs besides the conversation itself.
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub client: Client,
+    pub auth: ResolvedAuth,
+    pub model: String,
+    pub thinking: String,
+    pub context: ContextMode,
+    pub cwd: PathBuf,
+}
 
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     TextDelta(String),
     ThinkingDelta(String),
-    ToolStart { id: String, name: String, args: Value },
-    ToolDone { id: String, name: String, output: String, diff: Option<String>, is_error: bool },
-    AssistantMessage(SessionMessage),
+    ToolStart(ToolCall),
+    /// A finished assistant turn or tool result, ready to append to the session.
+    Message(SessionMessage),
     Error(String),
     Done,
 }
@@ -37,15 +48,14 @@ pub fn build_system_prompt(cwd: &Path) -> String {
         cwd.display(),
         Utc::now().format("%Y-%m-%d")
     );
-    for candidate in ["AGENTS.md", "CLAUDE.md"] {
-        let p = cwd.join(candidate);
-        if let Ok(content) = std::fs::read_to_string(&p) {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = cwd.join(name);
+        if let Ok(content) = std::fs::read_to_string(&path) {
             let trimmed: String = content.chars().take(6000).collect();
-            prompt.push_str(&format!(
-                "\n\n<project_instructions path=\"{}\">\n{}\n</project_instructions>",
-                p.display(),
-                trimmed
-            ));
+            prompt += &format!(
+                "\n\n<project_instructions path=\"{}\">\n{trimmed}\n</project_instructions>",
+                path.display()
+            );
         }
     }
     prompt
@@ -53,275 +63,170 @@ pub fn build_system_prompt(cwd: &Path) -> String {
 
 fn to_api_messages(system_prompt: &str, history: &[SessionMessage]) -> Vec<Value> {
     let mut out = vec![json!({ "role": "system", "content": system_prompt })];
-    for msg in history {
-        match msg {
-            SessionMessage::User { content, .. } => {
-                out.push(json!({ "role": "user", "content": content }));
+    out.extend(history.iter().filter_map(|msg| {
+        Some(match msg {
+            SessionMessage::User { content, .. } => json!({ "role": "user", "content": content }),
+            SessionMessage::Assistant { content, tool_calls, .. } if tool_calls.is_empty() => {
+                json!({ "role": "assistant", "content": content })
             }
-            SessionMessage::Assistant { content, tool_calls, .. } => {
-                if tool_calls.is_empty() {
-                    out.push(json!({ "role": "assistant", "content": content }));
-                } else {
-                    let calls: Vec<Value> = tool_calls
-                        .iter()
-                        .map(|tc| {
-                            json!({
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.arguments.to_string()
-                                }
-                            })
-                        })
-                        .collect();
-                    out.push(json!({
-                        "role": "assistant",
-                        "content": if content.is_empty() { Value::Null } else { json!(content) },
-                        "tool_calls": calls
-                    }));
-                }
-            }
+            SessionMessage::Assistant { content, tool_calls, .. } => json!({
+                "role": "assistant",
+                "content": if content.is_empty() { Value::Null } else { json!(content) },
+                "tool_calls": tool_calls.iter().map(|tc| json!({
+                    "id": tc.id, "type": "function",
+                    "function": { "name": tc.name, "arguments": tc.arguments.to_string() }
+                })).collect::<Vec<_>>()
+            }),
             SessionMessage::ToolResult { tool_call_id, content, .. } => {
-                out.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tool_call_id,
-                    "content": content
-                }));
+                json!({ "role": "tool", "tool_call_id": tool_call_id, "content": content })
             }
-            SessionMessage::BashExecution { command, output, exit_code, .. } => {
-                out.push(json!({
-                    "role": "user",
-                    "content": format!("Ran `!{command}` (exit {exit_code}):\n```\n{output}\n```")
-                }));
-            }
-            SessionMessage::SystemNotice { .. } => {}
-        }
-    }
+            SessionMessage::BashExecution { command, output, exit_code, .. } => json!({
+                "role": "user",
+                "content": format!("Ran `!{command}` (exit {exit_code}):\n```\n{output}\n```")
+            }),
+            SessionMessage::SystemNotice { .. } => return None,
+        })
+    }));
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Streams replies and runs the tools the model asks for until it stops calling them, at most
+/// 16 rounds.
 pub async fn run_agent_loop(
-    client: Client,
-    auth: ResolvedAuth,
-    model: String,
-    thinking_level: String,
-    context_mode: ContextMode,
-    cwd: std::path::PathBuf,
+    cfg: AgentConfig,
     mut history: Vec<SessionMessage>,
     cancel: Arc<AtomicBool>,
     tx: UnboundedSender<AgentEvent>,
 ) {
-    let system_prompt = build_system_prompt(&cwd);
+    let system_prompt = build_system_prompt(&cfg.cwd);
     let tools = openai_tool_definitions();
+    let send = |ev| {
+        tx.send(ev).ok();
+    };
 
-    for _step in 0..16 {
+    for _ in 0..16 {
         if cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(AgentEvent::Error("Cancelled by user".into()));
+            send(AgentEvent::Error("Cancelled by user".into()));
             break;
         }
         let messages = to_api_messages(&system_prompt, &history);
-        let last_role = messages
-            .last()
-            .and_then(|m| m["role"].as_str())
-            .unwrap_or("user");
-
-        match stream_completion(
-            &client,
-            &auth,
-            &model,
-            &thinking_level,
-            context_mode,
-            &messages,
-            &tools,
-            last_role,
-            &cancel,
-            &tx,
-        )
-        .await
-        {
-            Ok(assistant_msg) => {
-                let calls = match &assistant_msg {
-                    SessionMessage::Assistant { tool_calls, .. } => tool_calls.clone(),
-                    _ => Vec::new(),
-                };
-                history.push(assistant_msg.clone());
-                let _ = tx.send(AgentEvent::AssistantMessage(assistant_msg));
-
-                if calls.is_empty() {
-                    break;
-                }
-
-                for call in calls {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let _ = tx.send(AgentEvent::ToolStart {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        args: call.arguments.clone(),
-                    });
-                    let outcome = execute_tool(&call.name, &call.arguments, &cwd).await;
-                    let result_msg = SessionMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: outcome.output.clone(),
-                        diff: outcome.diff.clone(),
-                        is_error: outcome.is_error,
-                        timestamp: Utc::now().timestamp_millis(),
-                    };
-                    history.push(result_msg);
-                    let _ = tx.send(AgentEvent::ToolDone {
-                        id: call.id,
-                        name: call.name,
-                        output: outcome.output,
-                        diff: outcome.diff,
-                        is_error: outcome.is_error,
-                    });
-                }
-            }
+        let reply = match stream_completion(&cfg, &messages, &tools, &cancel, &send).await {
+            Ok(reply) => reply,
             Err(err) => {
-                let _ = tx.send(AgentEvent::Error(err.to_string()));
+                send(AgentEvent::Error(err.to_string()));
                 break;
             }
+        };
+        let calls = match &reply {
+            SessionMessage::Assistant { tool_calls, .. } => tool_calls.clone(),
+            _ => Vec::new(),
+        };
+        history.push(reply.clone());
+        send(AgentEvent::Message(reply));
+        if calls.is_empty() {
+            break;
+        }
+        for call in calls {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            send(AgentEvent::ToolStart(call.clone()));
+            let outcome = execute_tool(&call.name, &call.arguments, &cfg.cwd).await;
+            let result = SessionMessage::ToolResult {
+                tool_call_id: call.id,
+                tool_name: call.name,
+                content: outcome.output,
+                diff: outcome.diff,
+                is_error: outcome.is_error,
+                timestamp: Utc::now().timestamp_millis(),
+            };
+            history.push(result.clone());
+            send(AgentEvent::Message(result));
         }
     }
-    let _ = tx.send(AgentEvent::Done);
+    send(AgentEvent::Done);
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn stream_completion(
-    client: &Client,
-    auth: &ResolvedAuth,
-    model: &str,
-    thinking_level: &str,
-    context_mode: ContextMode,
+    cfg: &AgentConfig,
     messages: &[Value],
     tools: &Value,
-    last_role: &str,
-    cancel: &Arc<AtomicBool>,
-    tx: &UnboundedSender<AgentEvent>,
+    cancel: &AtomicBool,
+    send: &impl Fn(AgentEvent),
 ) -> Result<SessionMessage> {
-    let url = format!("{}/chat/completions", auth.base_url.trim_end_matches('/'));
     let mut body = json!({
-        "model": model,
-        "messages": messages,
-        "tools": tools,
-        "stream": true,
-        "stream_options": { "include_usage": true }
+        "model": cfg.model, "messages": messages, "tools": tools,
+        "stream": true, "stream_options": { "include_usage": true }
     });
-    if thinking_level != "off" && thinking_level != "none" {
-        body["reasoning_effort"] = json!(thinking_level);
+    if cfg.thinking != "off" && cfg.thinking != "none" {
+        body["reasoning_effort"] = json!(cfg.thinking);
     }
-
-    let mut req = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", auth.api_key))
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream");
-    if auth.is_copilot {
-        for (k, v) in COPILOT_HEADERS {
+    let url = format!("{}/chat/completions", cfg.auth.base_url.trim_end_matches('/'));
+    let mut req = cfg.auth.authorize(cfg.client.post(url)).header("Accept", "text/event-stream");
+    if cfg.auth.is_copilot {
+        let last_role = messages.last().and_then(|m| m["role"].as_str()).unwrap_or("user");
+        for (k, v) in copilot_dynamic_headers(last_role) {
             req = req.header(k, v);
         }
-        for (k, v) in copilot_dynamic_headers(last_role, false) {
-            req = req.header(k, v);
-        }
-        if context_mode == ContextMode::Long && model.starts_with("claude-") {
+        if cfg.context == ContextMode::Long && cfg.model.starts_with("claude-") {
             req = req.header("anthropic-beta", "context-1m-2025-08-07");
         }
     }
-
     let resp = req.json(&body).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(anyhow!("API error {status}: {err_text}"));
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(anyhow!("API error {status}: {}", resp.text().await.unwrap_or_default()));
     }
 
-    let mut content = String::new();
-    let mut thinking = String::new();
+    let (mut content, mut thinking, mut buf) = (String::new(), String::new(), String::new());
     let mut usage = TokenUsage::default();
-    let mut pending_calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
-    let mut buf = String::new();
+    let mut calls: BTreeMap<u64, (String, String, String)> = BTreeMap::new();
     let mut stream = resp.bytes_stream();
-
     while let Some(chunk) = stream.next().await {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("Cancelled by user"));
         }
-        let bytes = chunk?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        buf.push_str(&String::from_utf8_lossy(&chunk?));
         while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
+            let line: String = buf.drain(..=pos).collect();
+            let data = line.trim().strip_prefix("data:").unwrap_or_default();
+            let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else { continue };
+            if let Some(u) = ev["usage"].as_object() {
+                usage.input = u["prompt_tokens"].as_u64().unwrap_or(usage.input);
+                usage.output = u["completion_tokens"].as_u64().unwrap_or(usage.output);
+                usage.total_tokens =
+                    u["total_tokens"].as_u64().unwrap_or(usage.input + usage.output);
             }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
-            if let Some(u) = ev.get("usage").and_then(|v| v.as_object()) {
-                usage.input = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(usage.input);
-                usage.output = u.get("completion_tokens").and_then(|v| v.as_u64()).unwrap_or(usage.output);
-                usage.total_tokens = u
-                    .get("total_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(usage.input + usage.output);
-            }
-            let Some(delta) = ev["choices"].get(0).and_then(|c| c.get("delta")) else {
-                continue;
-            };
-            if let Some(t) = delta["reasoning_content"]
-                .as_str()
-                .or_else(|| delta["reasoning"].as_str())
-                && !t.is_empty()
-            {
+            let delta = &ev["choices"][0]["delta"];
+            let reasoning = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str());
+            if let Some(t) = reasoning.filter(|t| !t.is_empty()) {
                 thinking.push_str(t);
-                let _ = tx.send(AgentEvent::ThinkingDelta(t.to_string()));
+                send(AgentEvent::ThinkingDelta(t.into()));
             }
-            if let Some(c) = delta["content"].as_str()
-                && !c.is_empty()
-            {
+            if let Some(c) = delta["content"].as_str().filter(|c| !c.is_empty()) {
                 content.push_str(c);
-                let _ = tx.send(AgentEvent::TextDelta(c.to_string()));
+                send(AgentEvent::TextDelta(c.into()));
             }
-            if let Some(tcs) = delta["tool_calls"].as_array() {
-                for tc in tcs {
-                    let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                    let entry = pending_calls.entry(idx).or_default();
-                    if let Some(id) = tc["id"].as_str() {
-                        entry.0.push_str(id);
-                    }
-                    if let Some(name) = tc["function"]["name"].as_str() {
-                        entry.1.push_str(name);
-                    }
-                    if let Some(args) = tc["function"]["arguments"].as_str() {
-                        entry.2.push_str(args);
-                    }
-                }
+            for tc in delta["tool_calls"].as_array().into_iter().flatten() {
+                let (id, name, args) = calls.entry(tc["index"].as_u64().unwrap_or(0)).or_default();
+                id.push_str(tc["id"].as_str().unwrap_or(""));
+                name.push_str(tc["function"]["name"].as_str().unwrap_or(""));
+                args.push_str(tc["function"]["arguments"].as_str().unwrap_or(""));
             }
         }
     }
 
-    let tool_calls: Vec<ToolCall> = pending_calls
+    let tool_calls = calls
         .into_values()
         .filter(|(_, name, _)| !name.is_empty())
-        .map(|(id, name, raw_args)| ToolCall {
+        .map(|(id, name, args)| ToolCall {
             id: if id.is_empty() { format!("call_{name}") } else { id },
+            arguments: serde_json::from_str(&args).unwrap_or_else(|_| json!({})),
             name,
-            arguments: serde_json::from_str(&raw_args).unwrap_or_else(|_| json!({})),
         })
         .collect();
-
-    Ok(SessionMessage::Assistant {
-        content,
-        thinking,
-        tool_calls,
-        model: model.to_string(),
-        usage,
-        timestamp: Utc::now().timestamp_millis(),
-    })
+    let (model, timestamp) = (cfg.model.clone(), Utc::now().timestamp_millis());
+    Ok(SessionMessage::Assistant { content, thinking, tool_calls, model, usage, timestamp })
 }
 
 #[cfg(test)]
